@@ -1,102 +1,94 @@
 [org 0x8000]
 [bits 32]
 
-    ; Ensure data segments are correctly loaded for flat 32-bit addressing
     mov ax, 0x10
     mov ds, ax
     mov es, ax
 
-    ; --- MAIN PROGRAM EXECUTION ---
-    call clear                  ; Clear screen text and reset hardware
+    call clear
 
-    ; 1. Print first string
     mov esi, string             
     mov edi, 0xB8000            
-    mov ah, 0x0B                ; Light Cyan color attribute
+    mov ah, 0x0B
     call print                  
 
-    ; 2. Print second string (will automatically flow right after)
     mov esi, string2            
     call print                  
 
-    jmp $                       ; Hang CPU
+main:
+    call getInput
 
-; --- PRINT FUNCTION WITH NEWLINE & CURSOR SUPPORT ---
+    mov esi, adress_buffer
+    call ascii_to_hex
+    jmp eax
+
+; --- PRINT ---
 print:
     push eax
     push ebx
     push edx
     push esi
-    ; Note: EDI is NOT pushed/popped here so sequential calls know where to continue printing!
 
 .loop:
     mov al, [esi]               
-    cmp al, 0                   ; Check for End of String
+    cmp al, 0
     je .done                    
-    
-    cmp al, 0x0A                ; Check for Newline character (\n)
+    cmp al, 0x0A
     je .newline
 
-    ; Print normal character
     mov [edi], ax
-    add edi, 2                  ; Advance text destination cell by 2 bytes
-    inc esi                     ; Advance string source pointer by 1 byte
+    add edi, 2
+    inc esi
 
 .update_cursor:
-    ; --- SAFE HARDWARE CURSOR REGISTRATION TRACKING ---
-    push eax                    ; Protect character and colors from destruction
-    push ebx                    ; Protect calculations
-    push edx                    ; Protect port targets
+    push eax
+    push ebx
+    push edx
 
     mov ebx, edi
-    sub ebx, 0xB8000            ; Drop memory base to expose raw byte offset
-    shr ebx, 1                  ; Convert raw byte offset to absolute 1D character cell index
+    sub ebx, 0xB8000
+    shr ebx, 1
 
-    ; 1. Send High Byte (BH)
     mov dx, 0x3D4
-    mov al, 0x0E                ; Target Index: Cursor Location High
+    mov al, 0x0E
     out dx, al
     mov dx, 0x3D5
     mov al, bh                  
     out dx, al
 
-    ; 2. Send Low Byte (BL)
     mov dx, 0x3D4
-    mov al, 0x0F                ; Target Index: Cursor Location Low
+    mov al, 0x0F
     out dx, al
     mov dx, 0x3D5
     mov al, bl                  
     out dx, al
 
-    pop edx                     ; Restore loop registers completely clean
+    pop edx
     pop ebx
     pop eax
     jmp .loop                   
 
 .newline:
-    push ecx                    ; Use ECX as a temporary safe keeping spot for our color attribute (AH)
-    mov ch, ah                  ; Save color attribute in CH
-    
-    ; Formula to jump to next row: Current address - Base (0xB8000)
+    push ecx
+    mov ch, ah
+
     mov eax, edi
-    sub eax, 0xB8000            ; Get current byte offset on screen
+    sub eax, 0xB8000
     
-    ; Divide offset by 160 to find current row
     mov ebx, 160
     xor edx, edx
-    div ebx                     ; EAX = current row number
-    inc eax                     ; EAX = next row number
+    div ebx
+    inc eax
     
-    ; Multiply next row by 160 to get new byte offset
     mul ebx                     
-    add eax, 0xB8000            ; Add base back to get actual memory address
-    mov edi, eax                ; Update EDI to start of next line
+    add eax, 0xB8000
+    mov edi, eax
     
-    mov ah, ch                  ; Restore color attribute back into AH from CH
-    pop ecx                     ; Restore original ECX
+    mov ah, ch
+    pop ecx
     
-    inc esi                     ; Skip past the newline character in the string
-    jmp .update_cursor          ; Force cursor to snap to the start of the new line
+    inc esi
+    jmp .update_cursor
 
 .done:
     pop esi
@@ -105,22 +97,21 @@ print:
     pop eax
     ret                         
 
-; --- CLEAR SCREEN FUNCTION ---
+; --- CLEAR ---
 clear:
     push eax                    
     push ecx
     push edi
 
     mov edi, 0xB8000            
-    mov ecx, 2000               ; 80 columns * 25 rows = 2000 cells
-    mov ax, 0x0720              ; Space character, Light Gray on Black
+    mov ecx, 2000
+    mov ax, 0x0720
 
 .loop:
     mov [edi], ax               
     add edi, 2                  
     loop .loop                  
 
-    ; Reset hardware cursor back to top-left corner index 0
     mov dx, 0x3D4
     mov al, 0x0E
     out dx, al
@@ -140,6 +131,164 @@ clear:
     pop eax
     ret                         
 
-; --- DATA SECTION ---
-string:  db "Booting...", 0x0A, 0   
-string2: db "OK", 0
+
+
+mogs:
+mov esi, test_str
+mov ah, 0x0B
+call print
+jmp $
+ 
+; --- KEYBOARD INPUT WITH PER-CHARACTER ECHO ---
+getInput:
+    push eax
+    push ebx
+    push ecx
+    push edi
+    push esi
+
+    mov ebx, adress_buffer
+    call clear_address_buffer
+
+.loop_start:
+    xor eax, eax
+
+.poll:
+    in al, 0x64
+    test al, 0x01
+    jz .poll
+
+    in al, 0x60
+
+    test al, 0x80
+    jnz .loop_start
+
+    cmp al, 0xE0
+    je .loop_start
+
+    cmp al, 0x3F
+    ja .loop_start
+
+    push eax
+    mov al, 0x20
+    out 0x20, al
+    pop eax
+
+    mov esi, scancode_table
+    add esi, eax
+    mov al, [ds:esi]
+
+    test al, al
+    jz .loop_start
+
+    ; Store into buffer
+    mov [ds:ebx + ecx], al
+    inc ecx
+
+    ; --- ECHO: print this one character immediately ---
+    ; Write character + current color into echo_char temp buffer
+    ; AH still holds the color from the last print call (0x0E yellow)
+    ; but we need a safe color — use 0x0F white
+    mov byte [echo_char], al        ; store the character
+    mov byte [echo_char + 1], 0     ; null terminator
+
+    push ecx                        ; protect buffer index
+    push ebx                        ; protect buffer pointer
+    mov esi, echo_char
+    mov ah, 0x0F                    ; white
+    call print
+    pop ebx
+    pop ecx
+
+    cmp ecx, 4
+    jne .loop_start
+
+    ; Print newline after 4 chars so output appears on next line
+    push ecx
+    push ebx
+    mov esi, newline_str
+    mov ah, 0x0F
+    call print
+    pop ebx
+    pop ecx
+
+    pop esi
+    pop edi
+    pop ecx
+    pop ebx
+    pop eax
+    ret
+
+clear_address_buffer:
+    mov dword [adress_buffer], 0
+    xor ecx, ecx
+    ret
+
+; --- ASCII TO HEX ---
+ascii_to_hex:
+    push esi
+    mov esi, adress_buffer
+    xor eax, eax
+    mov ecx, 4
+
+.loop:
+    xor ebx, ebx
+    mov bl, [ds:esi]
+    inc esi
+
+    cmp bl, '0'
+    jb .invalid
+    cmp bl, '9'
+    jbe .is_digit
+    cmp bl, 'A'
+    jb .invalid
+    cmp bl, 'F'
+    jbe .is_alpha
+    jmp .invalid
+
+.is_digit:
+    sub bl, '0'
+    jmp .got_nibble
+
+.is_alpha:
+    sub bl, 'A'
+    add bl, 0x0A
+
+.got_nibble:
+    shl eax, 4
+    or  eax, ebx
+    dec ecx
+    jnz .loop
+
+    pop esi
+    ret
+
+.invalid:
+    xor eax, eax
+    pop esi
+    ret
+
+; --- REACHABLE TEST ROUTINE ---
+; Find its address with: nasm -f bin kernel.asm -l kernel.lst
+; Add 0x8000 to the offset shown for "my_test" and type that at the prompt
+my_test:
+    mov esi, test_str
+    mov ah, 0x0B
+    call print
+    jmp main
+
+; --- DATA ---
+string:      db "Booting...", 0x0A, 0
+string2:     db "OK", 0x0A, 0
+test_str:    db "JUMP OK", 0x0A, 0
+newline_str: db 0x0A, 0
+echo_char:   db 0, 0                ; temp buffer for single-char echo
+
+scancode_table:
+    db 0,  0, '1','2','3','4','5','6','7','8','9','0','-','=', 0,  0
+    db 'Q','W','E','R','T','Y','U','I','O','P','[',']',0x0A, 0, 'A','S'
+    db 'D','F','G','H','J','K','L',';',0x27,'`', 0, 0x5C,'Z','X','C','V'
+    db 'B','N','M',',','.','/', 0,  '*', 0, ' ', 0,  0,  0,  0,  0,  0
+
+adress_buffer: times 4 db 0
+               db 0
