@@ -6,12 +6,10 @@
     mov es, ax
 
     call clear
-
-    mov esi, string             
+           
     mov edi, 0xB8000            
-    mov ah, 0x0B
     call print                  
-
+    mov ah, 0x0E
     mov esi, string2            
     call print                  
 
